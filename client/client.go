@@ -377,7 +377,11 @@ func (c *Client) cmdValid(pType pipeliningType, expectCode int, message string) 
 		return err
 	}
 
-	if !c.PipeliningActive() || pType == pipeliningTypeLast {
+	// Only a command which may be followed by another one in the same group stays
+	// buffered. A command which may not be pipelined is answered before anything
+	// else is sent, so it has to be sent first: STARTTLS left in the buffer while
+	// its reply is read waits for the command timeout.
+	if !c.PipeliningActive() || pType != pipeliningTypeAnywhere {
 		err = c.sender.Flush()
 		if err != nil {
 			return err

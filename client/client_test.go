@@ -12,6 +12,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/uponusolutions/go-smtp"
@@ -676,7 +677,7 @@ func TestTLSConnState(t *testing.T) {
 			return
 		}
 		defer func() { _ = c.Close() }()
-		if err := serverHandle(c, t); err != nil {
+		if err := serverHandle(c, t, false); err != nil {
 			t.Errorf("server error: %v", err)
 		}
 	}()
@@ -708,6 +709,38 @@ func TestTLSConnState(t *testing.T) {
 	<-serverDone
 }
 
+// TestStartTLSPipelining asserts that STARTTLS is sent at once on a connection
+// pipelining: it is answered before anything else is sent, and a client which
+// leaves it in its buffer waits for the reply until its command timeout.
+func TestStartTLSPipelining(t *testing.T) {
+	ln := newLocalListener(t)
+	defer func() { require.NoError(t, ln.Close()) }()
+	serverDone := make(chan bool)
+	go func() {
+		defer close(serverDone)
+		c, err := ln.Accept()
+		if err != nil {
+			t.Errorf("Server accept: %v", err)
+			return
+		}
+		defer func() { _ = c.Close() }()
+		if err := serverHandle(c, t, true); err != nil {
+			t.Errorf("server error: %v", err)
+		}
+	}()
+
+	c := New(WithPipelining(true), WithCommandTimeout(5*time.Second))
+	require.NoError(t, c.Dial(context.Background(), ln.Addr().String()))
+	require.True(t, c.PipeliningActive())
+
+	require.NoError(t, c.StartTLS(&tls.Config{ServerName: "example.com", RootCAs: testRootCAs}, ""))
+	_, ok := c.TLSConnectionState()
+	require.True(t, ok)
+
+	require.NoError(t, c.Quit())
+	<-serverDone
+}
+
 func newLocalListener(t *testing.T) net.Listener {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -728,8 +761,9 @@ func (s smtpSender) send(t *testing.T, f string) {
 	require.NoError(t, err)
 }
 
-// smtp server, finely tailored to deal with our own client only!
-func serverHandle(c net.Conn, t *testing.T) error {
+// smtp server, finely tailored to deal with our own client only! It offers
+// PIPELINING along with STARTTLS where pipelining says so.
+func serverHandle(c net.Conn, t *testing.T, pipelining bool) error {
 	send := func(d string) { smtpSender{c}.send(t, d) }
 	send("220 127.0.0.1 ESMTP service ready")
 	s := bufio.NewScanner(c)
@@ -737,6 +771,9 @@ func serverHandle(c net.Conn, t *testing.T) error {
 		switch s.Text() {
 		case "EHLO localhost":
 			send("250-127.0.0.1 ESMTP offers a warm hug of welcome")
+			if pipelining {
+				send("250-PIPELINING")
+			}
 			send("250-STARTTLS")
 			send("250 Ok")
 		case "STARTTLS":
